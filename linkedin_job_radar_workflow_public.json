@@ -1,0 +1,841 @@
+{
+  "name": "LinkedIn Job Radar",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [{ "field": "hours", "hoursInterval": 6 }]
+        }
+      },
+      "id": "698ba144-c895-4d2c-b621-efb3478cffe8",
+      "name": "Schedule: Posts Every 6h",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.3,
+      "position": [-3136, 32]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.apify.com/v2/acts/apimaestro~linkedin-posts-search-scraper-no-cookies/run-sync-get-dataset-items",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            { "name": "token", "value": "YOUR_APIFY_API_TOKEN" },
+            { "name": "timeout", "value": "180" }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "{\"searchQueries\":[\"\\\"Product Manager\\\" \\\"Bangalore\\\" hiring\",\"\\\"AI Product Manager\\\" \\\"Bangalore\\\" hiring\",\"\\\"Senior Product Manager\\\" \\\"Bangalore\\\" hiring\",\"\\\"Product Owner\\\" \\\"Bangalore\\\" hiring\"],\"sort_by\":\"date_posted\",\"total_posts\":5}",
+        "options": {
+          "timeout": 300000
+        }
+      },
+      "id": "999c279e-883e-4ba3-ad0a-dad4e72192d6",
+      "name": "Apify: Get LinkedIn Posts",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [-2896, 32],
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 5000
+    },
+    {
+      "parameters": {
+        "jsCode": "// Handle both: n8n auto-splits array OR returns full array as single item\nconst items = $input.all();\nlet posts;\nif (items.length > 1) {\n  posts = items.map(i => i.json);\n} else {\n  const raw = items[0].json;\n  posts = Array.isArray(raw) ? raw : (raw.items || raw.data || [raw]);\n}\nif (!posts || posts.length === 0) return [];\n\nreturn posts.map(p => {\n  const activityId = String(p.activity_id || p.id || p.postId || Math.random());\n  const qdrantCheckBody = JSON.stringify({\n    filter: { must: [{ key: 'post_id', match: { value: activityId } }] },\n    limit: 1,\n    with_payload: false,\n    with_vector: false\n  });\n  return {\n    json: {\n      activity_id: activityId,\n      text: p.text || p.content || p.postContent || '',\n      author_name: p.author?.name || p.authorFullName || p.name || '',\n      author_url: p.author?.url || p.authorUrl || p.profileUrl || '',\n      post_url: p.url || p.postUrl || p.shareUrl || '',\n      date_posted: p.postedAt || p.date || p.publishedAt || '',\n      qdrant_check_body: qdrantCheckBody\n    }\n  };\n});"
+      },
+      "id": "f8b207dd-be70-464d-8ed9-e38470a54ce6",
+      "name": "Split: Posts Array",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [-2672, 32]
+    },
+    {
+      "parameters": {
+        "batchSize": 1,
+        "options": {}
+      },
+      "id": "e3956448-b8be-4d27-aa8e-e950e986ea1b",
+      "name": "Loop: Each Post",
+      "type": "n8n-nodes-base.splitInBatches",
+      "typeVersion": 3,
+      "position": [-2448, 32]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://YOUR_QDRANT_CLUSTER_URL/collections/recruiter_posts/points/scroll",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "api-key", "value": "YOUR_QDRANT_API_KEY" },
+            { "name": "Content-Type", "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={{ $json.qdrant_check_body }}",
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "id": "5e96857b-bed1-4241-a1b7-d907e53a603b",
+      "name": "Qdrant: Check Post Exists",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [-2240, 32],
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 3000,
+      "alwaysOutputData": true,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": { "caseSensitive": true, "leftValue": "", "typeValidation": "loose" },
+          "conditions": [
+            {
+              "id": "cond-new-post",
+              "leftValue": "={{ ($json.result?.points?.length) ?? -1 }}",
+              "rightValue": 0,
+              "operator": { "type": "number", "operation": "lte" }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "c2a4211d-4237-4769-bb1d-fa4b9cd8f5a1",
+      "name": "IF: New Post?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.3,
+      "position": [-2016, 32]
+    },
+    {
+      "parameters": {
+        "jsCode": "const post = $('Loop: Each Post').item.json;\n\nconst prompt = [\n  'You are a data extraction AI. Extract structured data from this LinkedIn recruiter post.',\n  '',\n  'IMPORTANT ROLE FILTER: Only extract data if the post is hiring for one of these roles (or close variants):',\n  '- Product Manager',\n  '- Senior Product Manager',\n  '- AI Product Manager',\n  '- Product Owner',\n  '- Associate Product Manager',\n  '- Group Product Manager',\n  '- Director of Product',\n  'AND the location is Bangalore/Bengaluru (or remote India).',\n  'If the role does NOT match the above list or the location is NOT Bangalore/Bengaluru, set hiring_intent to EMPTY STRING and hiring_urgency_score to 0.',\n  '',\n  'POST TEXT:',\n  post.text || '',\n  '',\n  'AUTHOR: ' + (post.author_name || ''),\n  'AUTHOR URL: ' + (post.author_url || ''),\n  'POST URL: ' + (post.post_url || ''),\n  'ACTIVITY ID: ' + (post.activity_id || ''),\n  'DATE POSTED: ' + (post.date_posted || ''),\n  '',\n  'Return ONLY a valid JSON object (no markdown, no code blocks) with these exact fields:',\n  '{',\n  '  \"post_id\": \"' + (post.activity_id || '') + '\",',\n  '  \"role\": \"<exact job title being hired for, EMPTY STRING if not matching target roles above>\",',\n  '  \"company_name\": \"<company name or empty string>\",',\n  '  \"location\": \"<job location or empty string>\",',\n  '  \"primary_skills\": [\"skill1\", \"skill2\"],',\n  '  \"secondary_skills\": [\"skill1\"],',\n  '  \"must_have_skills\": [\"skill1\"],',\n  '  \"years_of_experience\": \"<e.g. 3-5 years or empty string>\",',\n  '  \"looking_for_college_students\": false,',\n  '  \"intern\": false,',\n  '  \"salary_package\": \"<e.g. 15-20 LPA or empty string>\",',\n  '  \"email\": \"<email if mentioned, else empty string>\",',\n  '  \"phone\": \"<phone if mentioned, else empty string>\",',\n  '  \"hiring_intent\": \"<one sentence on what PM role is hired for — MUST BE EMPTY STRING if role does not match target list or location is not Bangalore>\",',\n  '  \"author_name\": \"' + (post.author_name || '') + '\",',\n  '  \"author_linkedin_url\": \"' + (post.author_url || '') + '\",',\n  '  \"post_url\": \"' + (post.post_url || '') + '\",',\n  '  \"date_posted\": \"' + (post.date_posted || '') + '\",',\n  '  \"date_processed\": \"<today in YYYY-MM-DD format>\",',\n  '  \"keyword_matched\": \"Product Manager, Bangalore\",',\n  '  \"hiring_urgency_score\": 5',\n  '}',\n  '',\n  'hiring_urgency_score: integer 0-10. 0=not matching target role/location. 10=extremely urgent PM hiring in Bangalore.'\n].join('\\n');\n\nconst geminiBody = JSON.stringify({\n  contents: [{ parts: [{ text: prompt }] }],\n  generationConfig: { temperature: 0, responseMimeType: 'application/json' }\n});\n\nreturn [{\n  json: {\n    activity_id: post.activity_id || '',\n    text: post.text || '',\n    author_name: post.author_name || '',\n    author_url: post.author_url || '',\n    post_url: post.post_url || '',\n    date_posted: post.date_posted || '',\n    gemini_request_body: geminiBody\n  }\n}];"
+      },
+      "id": "20773d70-d186-4ee6-ba15-146b8df86aad",
+      "name": "Build: Post Gemini Prompt",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [-1792, -80]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            { "name": "key", "value": "YOUR_GEMINI_API_KEY" }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={{ $json.gemini_request_body }}",
+        "options": {
+          "timeout": 60000
+        }
+      },
+      "id": "c0d9192b-dab0-4c93-be0c-2c5e626fa85e",
+      "name": "Gemini: Extract Post Fields",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [-1568, -80],
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 5000
+    },
+    {
+      "parameters": {
+        "jsCode": "const geminiResp = $input.first().json;\nconst postData = $('Build: Post Gemini Prompt').item.json;\n\nlet extracted = {};\ntry {\n  const text = geminiResp?.candidates?.[0]?.content?.parts?.[0]?.text || '{}';\n  const clean = text.replace(/```json\\n?/g, '').replace(/```\\n?/g, '').trim();\n  extracted = JSON.parse(clean);\n} catch(e) {\n  extracted = { hiring_intent: '', hiring_urgency_score: 0 };\n}\n\nconst today = new Date().toISOString().split('T')[0];\nconst actId = postData.activity_id || '';\n\nconst fields = {\n  post_id: extracted.post_id || actId,\n  role: extracted.role || '',\n  company_name: extracted.company_name || '',\n  location: extracted.location || '',\n  primary_skills: Array.isArray(extracted.primary_skills) ? extracted.primary_skills.join(', ') : (extracted.primary_skills || ''),\n  secondary_skills: Array.isArray(extracted.secondary_skills) ? extracted.secondary_skills.join(', ') : (extracted.secondary_skills || ''),\n  must_have_skills: Array.isArray(extracted.must_have_skills) ? extracted.must_have_skills.join(', ') : (extracted.must_have_skills || ''),\n  years_of_experience: extracted.years_of_experience || '',\n  looking_for_college_students: String(extracted.looking_for_college_students ?? false),\n  intern: String(extracted.intern ?? false),\n  salary_package: extracted.salary_package || '',\n  email: extracted.email || '',\n  phone: extracted.phone || '',\n  hiring_intent: extracted.hiring_intent || '',\n  author_name: extracted.author_name || postData.author_name || '',\n  author_linkedin_url: extracted.author_linkedin_url || postData.author_url || '',\n  post_url: extracted.post_url || postData.post_url || '',\n  date_posted: extracted.date_posted || postData.date_posted || '',\n  date_processed: today,\n  keyword_matched: extracted.keyword_matched || 'Product Manager, Bangalore',\n  hiring_urgency_score: extracted.hiring_urgency_score || 0\n};\n\nconst embedText = fields.primary_skills || fields.role || 'product manager';\nconst embedBody = JSON.stringify({\n  content: { parts: [{ text: embedText }] },\n  outputDimensionality: 768\n});\n\nreturn [{\n  json: Object.assign({}, fields, { _embed_request: embedBody, _point_id_source: actId })\n}];"
+      },
+      "id": "bdd8b401-7252-40c2-a560-f0eb94bc5595",
+      "name": "Parse: Post Fields",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [-1360, -80]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": { "caseSensitive": true, "leftValue": "", "typeValidation": "loose" },
+          "conditions": [
+            {
+              "id": "cond-intent",
+              "leftValue": "={{ $json.hiring_intent }}",
+              "operator": { "type": "string", "operation": "notEmpty", "singleValue": true }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "parameters": {
+        "method": "POST",
+        "url": "https://generativelanguage.googleapis.com/v1beta/models/gemini-embedding-001:embedContent",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            { "name": "key", "value": "YOUR_GEMINI_API_KEY" }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={{ $json._embed_request }}",
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "id": "embed-post-001",
+      "name": "Gemini: Embed Post Skills",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [-1200, -80],
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 3000
+    },
+    {
+      "parameters": {
+        "jsCode": "const embedResp = $input.first().json;\nconst parsed = $('Parse: Post Fields').item.json;\n\nlet vector = new Array(768).fill(0.0);\ntry {\n  vector = embedResp?.embedding?.values || new Array(768).fill(0.0);\n} catch(e) {}\n\nfunction toPointId(str) {\n  let h = 2166136261 >>> 0;\n  for (let i = 0; i < str.length; i++) {\n    h = Math.imul(h ^ str.charCodeAt(i), 16777619) >>> 0;\n  }\n  return h || 1;\n}\n\nconst pointId = toPointId(parsed._point_id_source || String(Date.now()));\nconst payload = Object.assign({}, parsed);\ndelete payload._embed_request;\ndelete payload._point_id_source;\n\nconst qdrantUpsertBody = JSON.stringify({\n  points: [{\n    id: pointId,\n    vector: vector,\n    payload: payload\n  }]\n});\n\nreturn [{\n  json: Object.assign({}, payload, { _qdrant_body: qdrantUpsertBody })\n}];"
+      },
+      "id": "build-qdrant-post-001",
+      "name": "Build: Post Qdrant Body",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [-1050, -80]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": { "caseSensitive": true, "leftValue": "", "typeValidation": "loose" },
+          "conditions": [
+            {
+              "id": "cond-intent",
+              "leftValue": "={{ $json.hiring_intent }}",
+              "operator": { "type": "string", "operation": "notEmpty", "singleValue": true }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "358725ab-4a71-4a99-83c8-1b62cbd76244",
+      "name": "IF: Has Hiring Intent?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.3,
+      "position": [-1136, -80]
+    },
+    {
+      "parameters": {
+        "method": "PUT",
+        "url": "https://YOUR_QDRANT_CLUSTER_URL/collections/recruiter_posts/points",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "api-key", "value": "YOUR_QDRANT_API_KEY" },
+            { "name": "Content-Type", "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={{ $json._qdrant_body }}",
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "id": "ce33de37-151d-4950-9a98-c29284fcadc7",
+      "name": "Qdrant: Save Post",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [-912, -176],
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 3000
+    },
+    {
+      "parameters": {
+        "jsCode": "const data = $('Build: Post Qdrant Body').item.json;\nconst row = Object.assign({}, data);\ndelete row._qdrant_body;\nreturn [{ json: row }];"
+      },
+      "id": "prep-post-sheet-001",
+      "name": "Prepare: Post Sheet Row",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [-800, -176]
+    },
+    {
+      "parameters": {
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "value": "YOUR_GOOGLE_SHEET_ID",
+          "mode": "id"
+        },
+        "sheetName": {
+          "mode": "name",
+          "value": "Recruiter Posts"
+        },
+        "columns": {
+          "mappingMode": "autoMapInputData",
+          "value": {},
+          "matchingColumns": [],
+          "schema": [
+            { "id": "post_id", "displayName": "post_id", "required": false, "defaultMatch": false, "display": true, "type": "string", "canBeUsedToMatch": true, "removed": false },
+            { "id": "role", "displayName": "role", "required": false, "defaultMatch": false, "display": true, "type": "string", "canBeUsedToMatch": true, "removed": false },
+            { "id": "company_name", "displayName": "company_name", "required": false, "defaultMatch": false, "display": true, "type": "string", "canBeUsedToMatch": true, "removed": false },
+            { "id": "location", "displayName": "location", "required": false, "defaultMatch": false, "display": true, "type": "string", "canBeUsedToMatch": true, "removed": false },
+            { "id": "primary_skills", "displayName": "primary_skills", "required": false, "defaultMatch": false, "display": true, "type": "string", "canBeUsedToMatch": true, "removed": false },
+            { "id": "secondary_skills", "displayName": "secondary_skills", "required": false, "defaultMatch": false, "display": true, "type": "string", "canBeUsedToMatch": true, "removed": false },
+            { "id": "must_have_skills", "displayName": "must_have_skills", "required": false, "defaultMatch": false, "display": true, "type": "string", "canBeUsedToMatch": true, "removed": false },
+            { "id": "years_of_experience", "displayName": "years_of_experience", "required": false, "defaultMatch": false, "display": true, "type": "string", "canBeUsedToMatch": true, "removed": false },
+            { "id": "looking_for_college_students", "displayName": "looking_for_college_students", "required": false, "defaultMatch": false, "display": true, "type": "string", "canBeUsedToMatch": true, "removed": false },
+            { "id": "intern", "displayName": "intern", "required": false, "defaultMatch": false, "display": true, "type": "string", "canBeUsedToMatch": true, "removed": false },
+            { "id": "salary_package", "displayName": "salary_package", "required": false, "defaultMatch": false, "display": true, "type": "string", "canBeUsedToMatch": true, "removed": false },
+            { "id": "email", "displayName": "email", "required": false, "defaultMatch": false, "display": true, "type": "string", "canBeUsedToMatch": true, "removed": false },
+            { "id": "phone", "displayName": "phone", "required": false, "defaultMatch": false, "display": true, "type": "string", "canBeUsedToMatch": true, "removed": false },
+            { "id": "hiring_intent", "displayName": "hiring_intent", "required": false, "defaultMatch": false, "display": true, "type": "string", "canBeUsedToMatch": true, "removed": false },
+            { "id": "author_name", "displayName": "author_name", "required": false, "defaultMatch": false, "display": true, "type": "string", "canBeUsedToMatch": true, "removed": false },
+            { "id": "author_linkedin_url", "displayName": "author_linkedin_url", "required": false, "defaultMatch": false, "display": true, "type": "string", "canBeUsedToMatch": true, "removed": false },
+            { "id": "post_url", "displayName": "post_url", "required": false, "defaultMatch": false, "display": true, "type": "string", "canBeUsedToMatch": true, "removed": false },
+            { "id": "date_posted", "displayName": "date_posted", "required": false, "defaultMatch": false, "display": true, "type": "string", "canBeUsedToMatch": true, "removed": false },
+            { "id": "date_processed", "displayName": "date_processed", "required": false, "defaultMatch": false, "display": true, "type": "string", "canBeUsedToMatch": true, "removed": false },
+            { "id": "keyword_matched", "displayName": "keyword_matched", "required": false, "defaultMatch": false, "display": true, "type": "string", "canBeUsedToMatch": true, "removed": false },
+            { "id": "hiring_urgency_score", "displayName": "hiring_urgency_score", "required": false, "defaultMatch": false, "display": true, "type": "string", "canBeUsedToMatch": true, "removed": false }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "id": "ea710c13-4f17-4b9d-8f0e-9242e65f33b5",
+      "name": "Sheets: Log Recruiter Post",
+      "alwaysOutputData": true,
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [-688, -176],
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "YOUR_GOOGLE_SHEETS_CREDENTIAL_ID",
+          "name": "Google Sheets account"
+        }
+      }
+    },
+
+    {
+      "parameters": {
+        "rule": {
+          "interval": [{ "field": "hours", "hoursInterval": 12 }]
+        }
+      },
+      "id": "sched-jobs-001",
+      "name": "Schedule: Jobs Every 12h",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.3,
+      "position": [-3136, 600]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.apify.com/v2/acts/harvestapi~linkedin-job-search/run-sync-get-dataset-items",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            { "name": "token", "value": "YOUR_APIFY_API_TOKEN" },
+            { "name": "timeout", "value": "180" }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "{\"jobTitles\":[\"Product Manager\",\"Senior Product Manager\",\"AI Product Manager\",\"Product Owner\",\"Associate Product Manager\",\"Group Product Manager\"],\"locations\":[\"Bengaluru, Karnataka, India\"],\"geoIds\":[\"105307040\"],\"postedLimit\":\"week\",\"maxItems\":20,\"sortBy\":\"date\"}",
+        "options": {
+          "timeout": 300000
+        }
+      },
+      "id": "apify-jobs-001",
+      "name": "Apify: Get LinkedIn Jobs",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [-2896, 600],
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 5000
+    },
+    {
+      "parameters": {
+        "jsCode": "const items = $input.all();\nlet jobs;\nif (items.length > 1) {\n  jobs = items.map(i => i.json);\n} else {\n  const raw = items[0].json;\n  jobs = Array.isArray(raw) ? raw : (raw.items || raw.data || [raw]);\n}\nif (!jobs || jobs.length === 0) return [];\n\nfunction extractLocation(loc) {\n  if (!loc) return '';\n  if (typeof loc === 'string') {\n    if (loc.startsWith('{') || loc.startsWith('[')) {\n      try { loc = JSON.parse(loc); } catch(e) { return loc; }\n    } else {\n      return loc;\n    }\n  }\n  if (typeof loc === 'object' && loc !== null) {\n    if (loc.parsed) {\n      const p = loc.parsed;\n      const parts = [p.city, p.state, p.country].filter(Boolean);\n      if (parts.length > 0) return parts.join(', ');\n    }\n    if (loc.linkedinText) return loc.linkedinText;\n    const parts = [loc.city, loc.state, loc.country].filter(Boolean);\n    if (parts.length > 0) return parts.join(', ');\n    return loc.name || loc.full || loc.display || JSON.stringify(loc);\n  }\n  return String(loc);\n}\n\nconst targetLoc = ['bangalore', 'bengaluru', 'karnataka', 'india', 'remote'];\n\nreturn jobs.filter(j => {\n  const rawLoc = JSON.stringify(j.location || '').toLowerCase();\n  return targetLoc.some(t => rawLoc.includes(t));\n}).map(j => {\n  const jobId = String(j.id || Math.random());\n  const qdrantCheckBody = JSON.stringify({\n    filter: { must: [{ key: 'post_id', match: { value: jobId } }] },\n    limit: 1,\n    with_payload: false,\n    with_vector: false\n  });\n  const applyUrl = (j.applyMethod && j.applyMethod.companyApplyUrl) ? j.applyMethod.companyApplyUrl : (j.linkedinUrl || '');\n  return {\n    json: {\n      id: jobId,\n      title: j.title || '',\n      company: (j.company && j.company.name) ? j.company.name : (typeof j.company === 'string' ? j.company : ''),\n      location: extractLocation(j.location),\n      description: (j.descriptionText || j.description || '').substring(0, 3000),\n      job_url: j.linkedinUrl || applyUrl,\n      date_posted: j.postedDate || j.postedAt || '',\n      salary: j.salary ? (j.salary.text || '') : '',\n      employment_type: j.employmentType || '',\n      workplace_type: j.workplaceType || '',\n      applicants: j.applicants || 0,\n      company_size: (j.company && j.company.employeeCount) ? j.company.employeeCount : 0,\n      company_industry: (j.company && j.company.industries) ? j.company.industries.join(', ') : '',\n      qdrant_check_body: qdrantCheckBody\n    }\n  };\n});"
+      },
+      "id": "split-jobs-001",
+      "name": "Split: Jobs Array",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [-2672, 600]
+    },
+    {
+      "parameters": {
+        "batchSize": 1,
+        "options": {}
+      },
+      "id": "loop-jobs-001",
+      "name": "Loop: Each Job",
+      "type": "n8n-nodes-base.splitInBatches",
+      "typeVersion": 3,
+      "position": [-2448, 600]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://YOUR_QDRANT_CLUSTER_URL/collections/job_listings/points/scroll",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "api-key", "value": "YOUR_QDRANT_API_KEY" },
+            { "name": "Content-Type", "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={{ $json.qdrant_check_body }}",
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "id": "qdrant-check-job-001",
+      "name": "Qdrant: Check Job Exists",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [-2240, 600],
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 3000,
+      "alwaysOutputData": true,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": { "caseSensitive": true, "leftValue": "", "typeValidation": "loose" },
+          "conditions": [
+            {
+              "id": "cond-new-job",
+              "leftValue": "={{ ($json.result?.points?.length) ?? -1 }}",
+              "rightValue": 0,
+              "operator": { "type": "number", "operation": "lte" }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "if-new-job-001",
+      "name": "IF: New Job?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.3,
+      "position": [-2016, 600]
+    },
+    {
+      "parameters": {
+        "jsCode": "const job = $('Loop: Each Job').item.json;\n\nconst prompt = [\n  'You are a data extraction AI. Extract structured data from this LinkedIn job listing.',\n  '',\n  'These are LinkedIn job listings already filtered for Product Manager roles in Bangalore.',\n  'Extract all fields. Set hiring_intent to a one-sentence summary of the role.',\n  'Only set hiring_intent to EMPTY STRING if the listing is clearly spam, expired, or not a real job.',\n  '',\n  'JOB TITLE: ' + (job.title || ''),\n  'COMPANY: ' + (job.company || ''),\n  'LOCATION: ' + (job.location || ''),\n  'JOB ID: ' + (job.id || ''),\n  'JOB URL: ' + (job.job_url || ''),\n  'DATE POSTED: ' + (job.date_posted || ''),\n  '',\n  'JOB DESCRIPTION:',\n  job.description || '',\n  '',\n  'Return ONLY a valid JSON object (no markdown, no code blocks) with these exact fields:',\n  '{',\n  '  \"post_id\": \"' + (job.id || '') + '\",',\n  '  \"role\": \"' + (job.title || '') + '\",',\n  '  \"company_name\": \"' + (job.company || '') + '\",',\n  '  \"location\": \"' + (job.location || '') + '\",',\n  '  \"primary_skills\": [\"skill1\", \"skill2\"],',\n  '  \"secondary_skills\": [\"skill1\"],',\n  '  \"must_have_skills\": [\"skill1\"],',\n  '  \"years_of_experience\": \"<e.g. 3-5 years or empty string>\",',\n  '  \"looking_for_college_students\": false,',\n  '  \"intern\": false,',\n  '  \"salary_package\": \"<salary range or empty string>\",',\n  '  \"email\": \"<application email or empty string>\",',\n  '  \"phone\": \"<phone number or empty string>\",',\n  '  \"hiring_intent\": \"<one sentence on the role — MUST BE EMPTY STRING if not a valid active listing>\",',\n  '  \"author_name\": \"' + (job.company || '') + '\",',\n  '  \"author_linkedin_url\": \"\",',\n  '  \"post_url\": \"' + (job.job_url || '') + '\",',\n  '  \"date_posted\": \"' + (job.date_posted || '') + '\",',\n  '  \"date_processed\": \"<today in YYYY-MM-DD format>\",',\n  '  \"keyword_matched\": \"Product Manager, Bangalore\",',\n  '  \"hiring_urgency_score\": 5',\n  '}',\n  '',\n  'hiring_urgency_score: integer 0-10. 0=not valid listing. 10=extremely urgent.'\n].join('\\n');\n\nconst geminiBody = JSON.stringify({\n  contents: [{ parts: [{ text: prompt }] }],\n  generationConfig: { temperature: 0, responseMimeType: 'application/json' }\n});\n\nreturn [{\n  json: {\n    id: job.id || '',\n    title: job.title || '',\n    company: job.company || '',\n    location: job.location || '',\n    job_url: job.job_url || '',\n    date_posted: job.date_posted || '',\n    gemini_request_body: geminiBody\n  }\n}];"
+      },
+      "id": "build-job-prompt-001",
+      "name": "Build: Job Gemini Prompt",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [-1792, 500]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            { "name": "key", "value": "YOUR_GEMINI_API_KEY" }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={{ $json.gemini_request_body }}",
+        "options": {
+          "timeout": 60000
+        }
+      },
+      "id": "gemini-jobs-001",
+      "name": "Gemini: Extract Job Fields",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [-1568, 500],
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 5000
+    },
+    {
+      "parameters": {
+        "jsCode": "const geminiResp = $input.first().json;\nconst jobData = $('Build: Job Gemini Prompt').item.json;\n\nlet extracted = {};\ntry {\n  const text = geminiResp?.candidates?.[0]?.content?.parts?.[0]?.text || '{}';\n  const clean = text.replace(/```json\\n?/g, '').replace(/```\\n?/g, '').trim();\n  extracted = JSON.parse(clean);\n} catch(e) {\n  extracted = { hiring_intent: '', hiring_urgency_score: 0 };\n}\n\nconst today = new Date().toISOString().split('T')[0];\nconst jobId = jobData.id || '';\n\nconst fields = {\n  post_id: extracted.post_id || jobId,\n  role: extracted.role || jobData.title || '',\n  company_name: extracted.company_name || jobData.company || '',\n  location: extracted.location || jobData.location || '',\n  primary_skills: Array.isArray(extracted.primary_skills) ? extracted.primary_skills.join(', ') : (extracted.primary_skills || ''),\n  secondary_skills: Array.isArray(extracted.secondary_skills) ? extracted.secondary_skills.join(', ') : (extracted.secondary_skills || ''),\n  must_have_skills: Array.isArray(extracted.must_have_skills) ? extracted.must_have_skills.join(', ') : (extracted.must_have_skills || ''),\n  years_of_experience: extracted.years_of_experience || '',\n  looking_for_college_students: String(extracted.looking_for_college_students ?? false),\n  intern: String(extracted.intern ?? false),\n  salary_package: extracted.salary_package || '',\n  email: extracted.email || '',\n  phone: extracted.phone || '',\n  hiring_intent: extracted.hiring_intent || '',\n  author_name: extracted.author_name || jobData.company || '',\n  author_linkedin_url: extracted.author_linkedin_url || '',\n  post_url: extracted.post_url || jobData.job_url || '',\n  date_posted: extracted.date_posted || jobData.date_posted || '',\n  date_processed: today,\n  keyword_matched: extracted.keyword_matched || 'Product Manager, Bangalore',\n  hiring_urgency_score: extracted.hiring_urgency_score || 0\n};\n\nconst embedText = fields.primary_skills || fields.role || 'product manager';\nconst embedBody = JSON.stringify({\n  content: { parts: [{ text: embedText }] },\n  outputDimensionality: 768\n});\n\nreturn [{\n  json: Object.assign({}, fields, { _embed_request: embedBody, _point_id_source: jobId })\n}];"
+      },
+      "id": "parse-job-001",
+      "name": "Parse: Job Fields",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [-1360, 500]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": { "caseSensitive": true, "leftValue": "", "typeValidation": "loose" },
+          "conditions": [
+            {
+              "id": "cond-job-intent",
+              "leftValue": "={{ $json.hiring_intent }}",
+              "operator": { "type": "string", "operation": "notEmpty", "singleValue": true }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "parameters": {
+        "method": "POST",
+        "url": "https://generativelanguage.googleapis.com/v1beta/models/gemini-embedding-001:embedContent",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            { "name": "key", "value": "YOUR_GEMINI_API_KEY" }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={{ $json._embed_request }}",
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "id": "embed-job-001",
+      "name": "Gemini: Embed Job Skills",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [-1200, 500],
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 3000
+    },
+    {
+      "parameters": {
+        "jsCode": "const embedResp = $input.first().json;\nconst parsed = $('Parse: Job Fields').item.json;\n\nlet vector = new Array(768).fill(0.0);\ntry {\n  vector = embedResp?.embedding?.values || new Array(768).fill(0.0);\n} catch(e) {}\n\nfunction toPointId(str) {\n  let h = 2166136261 >>> 0;\n  for (let i = 0; i < str.length; i++) {\n    h = Math.imul(h ^ str.charCodeAt(i), 16777619) >>> 0;\n  }\n  return h || 1;\n}\n\nconst pointId = toPointId(parsed._point_id_source || String(Date.now()));\nconst payload = Object.assign({}, parsed);\ndelete payload._embed_request;\ndelete payload._point_id_source;\n\nconst loc = (payload.location || '').toLowerCase();\nconst isTargetLocation = loc.includes('bangalore') || loc.includes('bengaluru') || loc.includes('karnataka') || loc.includes('india') || loc.includes('remote');\nif (!isTargetLocation) {\n  payload.hiring_intent = '';\n  payload.hiring_urgency_score = 0;\n}\n\nconst qdrantUpsertBody = JSON.stringify({\n  points: [{\n    id: pointId,\n    vector: vector,\n    payload: payload\n  }]\n});\n\nconst qdrantSimilaritySearch = JSON.stringify({\n  vector: vector,\n  limit: 4,\n  with_payload: true,\n  score_threshold: 0.7\n});\n\nreturn [{\n  json: Object.assign({}, payload, { _qdrant_body: qdrantUpsertBody, _qdrant_similarity_search: qdrantSimilaritySearch })\n}];"
+      },
+      "id": "build-qdrant-job-001",
+      "name": "Build: Job Qdrant Body",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [-1050, 500]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": { "caseSensitive": true, "leftValue": "", "typeValidation": "loose" },
+          "conditions": [
+            {
+              "id": "cond-job-intent",
+              "leftValue": "={{ $json.hiring_intent }}",
+              "operator": { "type": "string", "operation": "notEmpty", "singleValue": true }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "if-job-relevant-001",
+      "name": "IF: Has Job Intent?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.3,
+      "position": [-1136, 500]
+    },
+    {
+      "parameters": {
+        "method": "PUT",
+        "url": "https://YOUR_QDRANT_CLUSTER_URL/collections/job_listings/points",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "api-key", "value": "YOUR_QDRANT_API_KEY" },
+            { "name": "Content-Type", "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={{ $json._qdrant_body }}",
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "id": "qdrant-save-job-001",
+      "name": "Qdrant: Save Job",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [-912, 400],
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 3000
+    },
+    {
+      "parameters": {
+        "jsCode": "const data = $('Build: Job Qdrant Body').item.json;\nconst row = Object.assign({}, data);\ndelete row._qdrant_body;\ndelete row._qdrant_similarity_search;\nreturn [{ json: row }];"
+      },
+      "id": "prep-job-sheet-001",
+      "name": "Prepare: Job Sheet Row",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [-800, 400]
+    },
+    {
+      "parameters": {
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "value": "YOUR_GOOGLE_SHEET_ID",
+          "mode": "id"
+        },
+        "sheetName": {
+          "mode": "name",
+          "value": "Job Listings"
+        },
+        "columns": {
+          "mappingMode": "autoMapInputData",
+          "value": {},
+          "matchingColumns": [],
+          "schema": [],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "id": "sheets-jobs-001",
+      "name": "Sheets: Log Job Listing",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [-688, 400],
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "YOUR_GOOGLE_SHEETS_CREDENTIAL_ID",
+          "name": "Google Sheets account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://YOUR_QDRANT_CLUSTER_URL/collections/job_listings/points/search",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "api-key", "value": "YOUR_QDRANT_API_KEY" },
+            { "name": "Content-Type", "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={{ $('Build: Job Qdrant Body').item.json._qdrant_similarity_search }}",
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "id": "qdrant-similar-001",
+      "name": "Qdrant: Find Similar Jobs",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [-780, 500],
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 3000,
+      "alwaysOutputData": true,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "const searchResp = $input.first().json;\nconst currentJob = $('Build: Job Qdrant Body').item.json;\nconst currentId = currentJob.post_id || '';\n\nconst results = searchResp?.result || [];\nconst similar = results.filter(r => String(r.payload?.post_id || r.id) !== currentId && r.score >= 0.7);\n\nif (similar.length === 0) return [{ json: { _no_similar: true } }];\n\nconst today = new Date().toISOString().split('T')[0];\n\nreturn similar.slice(0, 3).map(r => ({\n  json: {\n    job_title: currentJob.role || '',\n    job_company: currentJob.company_name || '',\n    job_skills: currentJob.primary_skills || '',\n    job_url: currentJob.post_url || '',\n    similar_title: r.payload?.role || '',\n    similar_company: r.payload?.company_name || '',\n    similar_skills: r.payload?.primary_skills || '',\n    similar_url: r.payload?.post_url || '',\n    similarity_score: Math.round(r.score * 100) / 100,\n    date_found: today\n  }\n}));"
+      },
+      "id": "format-similar-001",
+      "name": "Format: Similar Jobs",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [-640, 500]
+    },
+    {
+      "parameters": {
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "value": "YOUR_GOOGLE_SHEET_ID",
+          "mode": "id"
+        },
+        "sheetName": {
+          "mode": "name",
+          "value": "Similar Jobs"
+        },
+        "columns": {
+          "mappingMode": "autoMapInputData",
+          "value": {},
+          "matchingColumns": [],
+          "schema": [],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "id": "sheets-similar-001",
+      "name": "Sheets: Log Similar Jobs",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [-500, 500],
+      "alwaysOutputData": true,
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "YOUR_GOOGLE_SHEETS_CREDENTIAL_ID",
+          "name": "Google Sheets account"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Schedule: Posts Every 6h": {
+      "main": [[{ "node": "Apify: Get LinkedIn Posts", "type": "main", "index": 0 }]]
+    },
+    "Apify: Get LinkedIn Posts": {
+      "main": [[{ "node": "Split: Posts Array", "type": "main", "index": 0 }]]
+    },
+    "Split: Posts Array": {
+      "main": [[{ "node": "Loop: Each Post", "type": "main", "index": 0 }]]
+    },
+    "Loop: Each Post": {
+      "main": [
+        [],
+        [{ "node": "Qdrant: Check Post Exists", "type": "main", "index": 0 }]
+      ]
+    },
+    "Qdrant: Check Post Exists": {
+      "main": [[{ "node": "IF: New Post?", "type": "main", "index": 0 }]]
+    },
+    "IF: New Post?": {
+      "main": [
+        [{ "node": "Build: Post Gemini Prompt", "type": "main", "index": 0 }],
+        [{ "node": "Loop: Each Post", "type": "main", "index": 0 }]
+      ]
+    },
+    "Build: Post Gemini Prompt": {
+      "main": [[{ "node": "Gemini: Extract Post Fields", "type": "main", "index": 0 }]]
+    },
+    "Gemini: Extract Post Fields": {
+      "main": [[{ "node": "Parse: Post Fields", "type": "main", "index": 0 }]]
+    },
+    "Parse: Post Fields": {
+      "main": [[{ "node": "Gemini: Embed Post Skills", "type": "main", "index": 0 }]]
+    },
+    "Gemini: Embed Post Skills": {
+      "main": [[{ "node": "Build: Post Qdrant Body", "type": "main", "index": 0 }]]
+    },
+    "Build: Post Qdrant Body": {
+      "main": [[{ "node": "IF: Has Hiring Intent?", "type": "main", "index": 0 }]]
+    },
+    "IF: Has Hiring Intent?": {
+      "main": [
+        [{ "node": "Qdrant: Save Post", "type": "main", "index": 0 }],
+        [{ "node": "Loop: Each Post", "type": "main", "index": 0 }]
+      ]
+    },
+    "Qdrant: Save Post": {
+      "main": [[{ "node": "Prepare: Post Sheet Row", "type": "main", "index": 0 }]]
+    },
+    "Prepare: Post Sheet Row": {
+      "main": [[{ "node": "Sheets: Log Recruiter Post", "type": "main", "index": 0 }]]
+    },
+    "Sheets: Log Recruiter Post": {
+      "main": [[{ "node": "Loop: Each Post", "type": "main", "index": 0 }]]
+    },
+
+    "Schedule: Jobs Every 12h": {
+      "main": [[{ "node": "Apify: Get LinkedIn Jobs", "type": "main", "index": 0 }]]
+    },
+    "Apify: Get LinkedIn Jobs": {
+      "main": [[{ "node": "Split: Jobs Array", "type": "main", "index": 0 }]]
+    },
+    "Split: Jobs Array": {
+      "main": [[{ "node": "Loop: Each Job", "type": "main", "index": 0 }]]
+    },
+    "Loop: Each Job": {
+      "main": [
+        [],
+        [{ "node": "Qdrant: Check Job Exists", "type": "main", "index": 0 }]
+      ]
+    },
+    "Qdrant: Check Job Exists": {
+      "main": [[{ "node": "IF: New Job?", "type": "main", "index": 0 }]]
+    },
+    "IF: New Job?": {
+      "main": [
+        [{ "node": "Build: Job Gemini Prompt", "type": "main", "index": 0 }],
+        [{ "node": "Loop: Each Job", "type": "main", "index": 0 }]
+      ]
+    },
+    "Build: Job Gemini Prompt": {
+      "main": [[{ "node": "Gemini: Extract Job Fields", "type": "main", "index": 0 }]]
+    },
+    "Gemini: Extract Job Fields": {
+      "main": [[{ "node": "Parse: Job Fields", "type": "main", "index": 0 }]]
+    },
+    "Parse: Job Fields": {
+      "main": [[{ "node": "Gemini: Embed Job Skills", "type": "main", "index": 0 }]]
+    },
+    "Gemini: Embed Job Skills": {
+      "main": [[{ "node": "Build: Job Qdrant Body", "type": "main", "index": 0 }]]
+    },
+    "Build: Job Qdrant Body": {
+      "main": [[{ "node": "IF: Has Job Intent?", "type": "main", "index": 0 }]]
+    },
+    "IF: Has Job Intent?": {
+      "main": [
+        [{ "node": "Qdrant: Save Job", "type": "main", "index": 0 }],
+        [{ "node": "Loop: Each Job", "type": "main", "index": 0 }]
+      ]
+    },
+    "Qdrant: Save Job": {
+      "main": [[{ "node": "Qdrant: Find Similar Jobs", "type": "main", "index": 0 }]]
+    },
+    "Qdrant: Find Similar Jobs": {
+      "main": [[{ "node": "Format: Similar Jobs", "type": "main", "index": 0 }]]
+    },
+    "Format: Similar Jobs": {
+      "main": [[{ "node": "Sheets: Log Similar Jobs", "type": "main", "index": 0 }]]
+    },
+    "Sheets: Log Similar Jobs": {
+      "main": [[{ "node": "Prepare: Job Sheet Row", "type": "main", "index": 0 }]]
+    },
+    "Prepare: Job Sheet Row": {
+      "main": [[{ "node": "Sheets: Log Job Listing", "type": "main", "index": 0 }]]
+    },
+    "Sheets: Log Job Listing": {
+      "main": [[{ "node": "Loop: Each Job", "type": "main", "index": 0 }]]
+    }
+  },
+  "pinData": {},
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner"
+  },
+  "staticData": null,
+  "tags": [],
+  "meta": {
+    "templateCredsSetupCompleted": true
+  }
+}
