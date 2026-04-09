@@ -35,6 +35,12 @@ You end up with a clean, structured spreadsheet of PM jobs that updates itself.
 | **Qdrant Cloud** | Vector database that handles deduplication and similarity search |
 | **Google Sheets** | Your output dashboard. Two tabs: Job Listings and Similar Jobs |
 
+**MCP & Skills Setup for Claude Code (You'll need to install CLaude on Desktop for this)**
+1. https://github.com/czlonkowski/n8n-mcp
+2. https://github.com/czlonkowski/n8n-skills
+
+Paste these repo links in Claude Code and ask it to install the MCP on your computer while you sit back and relax! (That easy)
+
 ---
 
 ## Setup Guide (Detailed, Beginner-Friendly)
