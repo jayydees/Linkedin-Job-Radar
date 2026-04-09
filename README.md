@@ -24,62 +24,6 @@ You end up with a clean, structured spreadsheet of PM jobs that updates itself.
 
 ---
 
-## The Pipeline: Step by Step
-
-Here is what each node in the workflow does. I have numbered them so you can follow along on the n8n canvas (the workflow file has sticky notes behind each node explaining the same thing).
-
-| # | Node Name | What It Does | Node Type |
-|---|-----------|-------------|-----------|
-| 1 | When clicking 'Execute workflow' | Kicks off the pipeline. For production, swap this with a Schedule Trigger (every 12h) | Manual Trigger |
-| 2 | Apify: Get LinkedIn Jobs | Calls the Apify LinkedIn scraper. Searches for 8 PM title variations in Bangalore. Returns raw job data | HTTP Request |
-| 3 | Split: Jobs Array | Takes the raw Apify response and flattens it into individual job objects. Cleans up location data, extracts company info, filters to Bangalore/India/Remote only | Code |
-| 4 | Filter: PM Relevance Check | Three-tier filter. Auto-approves obvious PM titles, auto-rejects non-PM titles (project manager, supply chain, etc.), and sends ambiguous titles to Gemini for a yes/no check | Code |
-| 5 | Loop: Each Job | Processes jobs one at a time through the rest of the pipeline | Split In Batches |
-| 6 | Qdrant: Check Job Exists | Queries Qdrant to see if this job ID already exists. This prevents processing the same job twice across runs | HTTP Request |
-| 7 | IF: New Job? | If Qdrant returned 0 matches, it is new. Proceed. If it already exists, skip and move to the next job | IF |
-| 8 | Build: Job Gemini Prompt | Constructs a detailed prompt with the job title, company, description. Asks Gemini to return a JSON with 21 fields | Code |
-| 9 | Gemini: Extract Job Fields | Sends the prompt to Gemini 2.5 Flash. Gets back structured JSON with skills, experience, urgency score, hiring intent | HTTP Request |
-| 10 | Parse: Job Fields | Parses Gemini's response. Converts arrays to comma-separated strings, sets defaults for missing values, prepares the embedding request | Code |
-| 11 | Gemini: Embed Job Skills | Sends primary skills text to Gemini Embedding API. Returns a 768-dimension vector for similarity search | HTTP Request |
-| 12 | Build: Job Qdrant Body | Combines extracted fields + embedding vector into a Qdrant point. Also prepares a similarity search query | Code |
-| 13 | IF: Has Job Intent? | Only proceeds if hiring_intent is not empty. Empty intent means spam, expired, or invalid listing. Skip those | IF |
-| 14 | Qdrant: Save Job | Upserts the job into Qdrant's job_listings collection with its vector and all metadata | HTTP Request |
-| 15 | Qdrant: Find Similar Jobs | Searches Qdrant using the job's skill vector to find stored jobs with similarity score >= 0.7. Returns top 4 matches | HTTP Request |
-| 16 | Format: Similar Jobs | Formats each match into a clean row: current job vs similar job with titles, companies, skills, URLs, and similarity score | Code |
-| 17 | Sheets: Log Similar Jobs | Appends similar job pairs to the "Similar Jobs" tab in Google Sheets | Google Sheets |
-| 18 | Prepare: Job Sheet Row | Strips out internal fields (Qdrant payloads, embedding data) so only clean job data gets written | Code |
-| 19 | Sheets: Log Job Listing | Appends the full extracted job data to the "Job Listings" tab. Then loops back for the next job | Google Sheets |
-
----
-
-## 21 Fields Extracted Per Job
-
-| # | Field | What It Is |
-|---|-------|-----------|
-| 1 | `post_id` | Unique LinkedIn job ID |
-| 2 | `role` | Job title (e.g., Senior Product Manager) |
-| 3 | `company_name` | Who is hiring |
-| 4 | `location` | Job location |
-| 5 | `primary_skills` | Core skills they want |
-| 6 | `secondary_skills` | Nice-to-have skills |
-| 7 | `must_have_skills` | Non-negotiable requirements |
-| 8 | `years_of_experience` | Experience range (e.g., 3-5 years) |
-| 9 | `looking_for_college_students` | Boolean flag |
-| 10 | `intern` | Boolean flag |
-| 11 | `salary_package` | Salary range if mentioned |
-| 12 | `email` | Application email if listed |
-| 13 | `phone` | Contact phone if listed |
-| 14 | `hiring_intent` | One-sentence summary of the role |
-| 15 | `author_name` | Recruiter or company name |
-| 16 | `author_linkedin_url` | Recruiter's LinkedIn profile |
-| 17 | `post_url` | Direct link to the job listing |
-| 18 | `date_posted` | When the job was posted on LinkedIn |
-| 19 | `date_processed` | When our workflow picked it up |
-| 20 | `keyword_matched` | Search keywords that matched |
-| 21 | `hiring_urgency_score` | AI-scored urgency from 0-10 |
-
----
-
 ## Tech Stack
 
 | Tool | What It Does Here |
@@ -307,6 +251,33 @@ This means over time, as more jobs accumulate, the similar jobs feature gets bet
 - **Workflow runtime**: With 20 jobs, the workflow takes 30-60 minutes because jobs are processed sequentially (each one makes ~8 API calls). This is fine for a scheduled workflow
 
 ---
+
+## 21 Fields Extracted Per Job
+
+| # | Field | What It Is |
+|---|-------|-----------|
+| 1 | `post_id` | Unique LinkedIn job ID |
+| 2 | `role` | Job title (e.g., Senior Product Manager) |
+| 3 | `company_name` | Who is hiring |
+| 4 | `location` | Job location |
+| 5 | `primary_skills` | Core skills they want |
+| 6 | `secondary_skills` | Nice-to-have skills |
+| 7 | `must_have_skills` | Non-negotiable requirements |
+| 8 | `years_of_experience` | Experience range (e.g., 3-5 years) |
+| 9 | `looking_for_college_students` | Boolean flag |
+| 10 | `intern` | Boolean flag |
+| 11 | `salary_package` | Salary range if mentioned |
+| 12 | `email` | Application email if listed |
+| 13 | `phone` | Contact phone if listed |
+| 14 | `hiring_intent` | One-sentence summary of the role |
+| 15 | `author_name` | Recruiter or company name |
+| 16 | `author_linkedin_url` | Recruiter's LinkedIn profile |
+| 17 | `post_url` | Direct link to the job listing |
+| 18 | `date_posted` | When the job was posted on LinkedIn |
+| 19 | `date_processed` | When our workflow picked it up |
+| 20 | `keyword_matched` | Search keywords that matched |
+| 21 | `hiring_urgency_score` | AI-scored urgency from 0-10 |
+
 
 ## Architecture
 
